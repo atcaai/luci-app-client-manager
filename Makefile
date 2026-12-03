@@ -14,7 +14,7 @@ LUCI_DEPENDS:=+luci-base +rpcd +rpcd-mod-luci +conntrack +iwinfo
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-client-manager
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.1.1
 PKG_RELEASE:=1
 
 PKG_LICENSE:=Apache-2.0
