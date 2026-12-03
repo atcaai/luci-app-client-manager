@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       arch:
-        description: 'OpenWrt SDK target-version (e.g., x86_64-24.10.0 or x86_64-main)'
+        description: 'OpenWrt SDK target-version'
         required: true
-        default: 'x86_64-24.10.0'
+        default: 'x86_64-25.12.6'
 
 jobs:
   build:
