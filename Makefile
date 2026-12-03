@@ -10,7 +10,7 @@ LUCI_DESCRIPTION:=Central management interface for all connected clients on your
 	View, search, and manage devices with WiFi access control, firewall policies, \
 	and per-client bandwidth speed limiting.
 
-LUCI_DEPENDS:=+luci-base +rpcd +rpcd-mod-luci +conntrack
+LUCI_DEPENDS:=+luci-base +rpcd +rpcd-mod-luci +conntrack +iwinfo
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-client-manager
