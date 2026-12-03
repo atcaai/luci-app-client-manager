@@ -1,6 +1,57 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tuhin Garai <tuhin@nightcode.org>
+# Hardened against RPC command and argument injection
+
+# --- Strict Input Validation Helpers ---
+
+valid_mac() {
+	printf '%s' "$1" | grep -qE '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'
+}
+
+valid_section() {
+	printf '%s' "$1" | grep -qE '^[a-zA-Z0-9_]+$'
+}
+
+valid_ip() {
+	printf '%s' "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
+				if (length($i) > 1 && substr($i, 1, 1) == "0") exit 1
+			}
+		}
+	'
+}
+
+valid_number() {
+	printf '%s' "$1" | grep -qE '^[0-9]+(\.[0-9]+)?$'
+}
+
+valid_unit() {
+	case "$1" in
+		Kbps|KBps|Mbps|MBps) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+calc_bytes() {
+	# Pass untrusted values via environment variables, never awk -v
+	VAL="$1" UNIT="$2" awk 'BEGIN {
+		v = ENVIRON["VAL"] + 0
+		u = ENVIRON["UNIT"]
+		if (u == "MBps") bytes = v * 1000000
+		else if (u == "Kbps") bytes = v * 125
+		else if (u == "KBps") bytes = v * 1000
+		else bytes = v * 125000
+		print int(bytes)
+	}'
+}
+
+is_positive() {
+	VAL="$1" awk 'BEGIN { exit ((ENVIRON["VAL"] + 0) > 0) ? 0 : 1 }'
+}
 
 # Handle rpcd "list" call
 if [ "$1" = "list" ]; then
@@ -55,13 +106,14 @@ if [ "$1" = "call" ]; then
 				DEVS=$(ubus call iwinfo devices 2>/dev/null | jsonfilter -e '@.devices[*]' 2>/dev/null || true)
 				for d in $DEVS; do
 					INFO=$(ubus call iwinfo info "{\"device\":\"$d\"}" 2>/dev/null || true)
-					S_NAME=$(echo "$INFO" | jsonfilter -e '@.ssid' 2>/dev/null || true)
-					S_FREQ=$(echo "$INFO" | jsonfilter -e '@.frequency' 2>/dev/null || true)
-					[ -n "$S_NAME" ] && echo "$d | $S_NAME | $S_FREQ" >> "$TMP_SSID"
+					S_NAME=$(printf '%s' "$INFO" | jsonfilter -e '@.ssid' 2>/dev/null || true)
+					S_FREQ=$(printf '%s' "$INFO" | jsonfilter -e '@.frequency' 2>/dev/null || true)
+					[ -n "$S_NAME" ] && printf '%s | %s | %s\n' "$d" "$S_NAME" "$S_FREQ" >> "$TMP_SSID"
 
 					ubus call iwinfo assoclist "{\"device\":\"$d\"}" 2>/dev/null | \
 						jsonfilter -e "@.results[*]" -e "mac=@.mac" -e "sig=@.signal" -e "noise=@.noise" 2>/dev/null | \
-						awk -v dev="$d" '
+						DEV="$d" awk '
+							BEGIN { dev = ENVIRON["DEV"] }
 							/mac=/ { mac=toupper(substr($0, 5)) }
 							/sig=/ { sig=substr($0, 5) }
 							/noise=/ { noise=substr($0, 7) }
@@ -79,7 +131,8 @@ if [ "$1" = "call" ]; then
 				for hd in $HDEVS; do
 					ubus call "hostapd.$hd" get_clients 2>/dev/null | \
 						jsonfilter -e '@.clients[*]' 2>/dev/null | \
-						awk -v dev="$hd" '
+						DEV="$hd" awk '
+							BEGIN { dev = ENVIRON["DEV"] }
 							/mac=/ { mac=toupper(substr($0, 5)) }
 							/signal=/ { sig=substr($0, 8) }
 							{
@@ -95,11 +148,11 @@ if [ "$1" = "call" ]; then
 			# Method 3: uci wireless SSID mapping
 			if command -v uci >/dev/null 2>&1; then
 				for s in $(uci -q show wireless 2>/dev/null | grep -E "=['\"]?wifi-iface['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
-					wiface=$(uci -q get wireless.$s.ifname 2>/dev/null || uci -q get wireless.$s.device 2>/dev/null || true)
-					wssid=$(uci -q get wireless.$s.ssid 2>/dev/null || true)
+					wiface=$(uci -q get "wireless.$s.ifname" 2>/dev/null || uci -q get "wireless.$s.device" 2>/dev/null || true)
+					wssid=$(uci -q get "wireless.$s.ssid" 2>/dev/null || true)
 					if [ -n "$wssid" ]; then
-						[ -n "$wiface" ] && echo "$wiface | $wssid | " >> "$TMP_SSID"
-						echo "$s | $wssid | " >> "$TMP_SSID"
+						[ -n "$wiface" ] && printf '%s | %s | \n' "$wiface" "$wssid" >> "$TMP_SSID"
+						printf '%s | %s | \n' "$s" "$wssid" >> "$TMP_SSID"
 					fi
 				done
 			fi
@@ -108,7 +161,8 @@ if [ "$1" = "call" ]; then
 			if command -v iw >/dev/null 2>&1; then
 				IW_DEVS=$(iw dev 2>/dev/null | awk '$1=="Interface"{print $2}')
 				for id in $IW_DEVS; do
-					iw dev "$id" station dump 2>/dev/null | awk -v dev="$id" '
+					iw dev "$id" station dump 2>/dev/null | DEV="$id" awk '
+						BEGIN { dev = ENVIRON["DEV"] }
 						/^Station/ { mac=toupper($2) }
 						/signal:/ {
 							sig=$2
@@ -122,8 +176,6 @@ if [ "$1" = "call" ]; then
 			fi
 
 			# Gather IPv6 addresses
-			TMP_IP6="/tmp/cm_ip6_$$.txt"
-			rm -f "$TMP_IP6"
 			if command -v ip >/dev/null 2>&1; then
 				ip -6 neighbor show 2>/dev/null | awk '
 					$1 ~ /^[0-9a-fA-F:]+$/ && $1 !~ /^fe80/ {
@@ -149,16 +201,14 @@ if [ "$1" = "call" ]; then
 			fi
 
 			# Gather static lease hostnames/IPs from UCI dhcp
-			TMP_UCI="/tmp/cm_uci_$$.txt"
-			rm -f "$TMP_UCI"
 			if command -v uci >/dev/null 2>&1; then
 				for s in $(uci -q show dhcp 2>/dev/null | grep -E "=['\"]?host['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
-					dmac=$(uci -q get dhcp.$s.mac 2>/dev/null | tr 'a-z' 'A-Z')
-					dip=$(uci -q get dhcp.$s.ip 2>/dev/null || true)
-					dname=$(uci -q get dhcp.$s.name 2>/dev/null || true)
+					dmac=$(uci -q get "dhcp.$s.mac" 2>/dev/null | tr 'a-z' 'A-Z')
+					dip=$(uci -q get "dhcp.$s.ip" 2>/dev/null || true)
+					dname=$(uci -q get "dhcp.$s.name" 2>/dev/null || true)
 					if [ -n "$dmac" ]; then
 						for m in $dmac; do
-							echo "$m $dip $dname" >> "$TMP_UCI"
+							printf '%s %s %s\n' "$m" "$dip" "$dname" >> "$TMP_UCI"
 						done
 					fi
 				done
@@ -176,8 +226,15 @@ if [ "$1" = "call" ]; then
 			[ -f "$LEASE_FILE" ] || LEASE_FILE="/dev/null"
 			[ -f "$ARP_FILE" ] || ARP_FILE="/dev/null"
 
-			awk -v wl_file="$TMP_WL" -v ssid_file="$TMP_SSID" -v ip6_file="$TMP_IP6" -v uci_file="$TMP_UCI" -v def_if="$DEF_IFACE" -v now="$NOW" '
+			WL_FILE="$TMP_WL" SSID_FILE="$TMP_SSID" IP6_FILE="$TMP_IP6" UCI_FILE="$TMP_UCI" DEF_IF="$DEF_IFACE" NOW_TS="$NOW" awk '
 			BEGIN {
+				wl_file = ENVIRON["WL_FILE"]
+				ssid_file = ENVIRON["SSID_FILE"]
+				ip6_file = ENVIRON["IP6_FILE"]
+				uci_file = ENVIRON["UCI_FILE"]
+				def_if = ENVIRON["DEF_IF"]
+				now = ENVIRON["NOW_TS"] + 0
+
 				print "{\"clients\":["
 				first = 1
 
@@ -297,9 +354,9 @@ if [ "$1" = "call" ]; then
 			;;
 
 		getClientDetail)
-			MAC=$(echo "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
-			if [ -z "$MAC" ]; then
-				echo '{"error":"MAC address required"}'
+			MAC=$(printf '%s' "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
+			if ! valid_mac "$MAC"; then
+				echo '{"error":"Invalid MAC address"}'
 				exit 0
 			fi
 
@@ -315,29 +372,29 @@ if [ "$1" = "call" ]; then
 			FREQ=""
 
 			if [ -f /tmp/dhcp.leases ]; then
-				LINE=$(grep -i "$MAC" /tmp/dhcp.leases | head -n 1)
+				LINE=$(grep -Fi "$MAC" /tmp/dhcp.leases | head -n 1)
 				if [ -n "$LINE" ]; then
-					LEASE_EXP=$(echo "$LINE" | awk '{print $1}')
-					IP=$(echo "$LINE" | awk '{print $3}')
-					H=$(echo "$LINE" | awk '{print $4}')
+					LEASE_EXP=$(printf '%s' "$LINE" | awk '{print $1}')
+					IP=$(printf '%s' "$LINE" | awk '{print $3}')
+					H=$(printf '%s' "$LINE" | awk '{print $4}')
 					[ "$H" != "*" ] && HOST="$H"
 				fi
 			fi
 
 			if command -v ip >/dev/null 2>&1; then
-				IP6=$(ip -6 neighbor show 2>/dev/null | grep -i "$MAC" | awk '{print $1}' | grep -v '^fe80' | head -n 1 || true)
+				IP6=$(ip -6 neighbor show 2>/dev/null | grep -Fi "$MAC" | awk '{print $1}' | grep -v '^fe80' | head -n 1 || true)
 			fi
 
 			if [ -f /proc/net/arp ]; then
-				ALINE=$(grep -i "$MAC" /proc/net/arp | head -n 1)
+				ALINE=$(grep -Fi "$MAC" /proc/net/arp | head -n 1)
 				if [ -n "$ALINE" ]; then
-					[ -z "$IP" ] && IP=$(echo "$ALINE" | awk '{print $1}')
-					IFACE=$(echo "$ALINE" | awk '{print $6}')
+					[ -z "$IP" ] && IP=$(printf '%s' "$ALINE" | awk '{print $1}')
+					IFACE=$(printf '%s' "$ALINE" | awk '{print $6}')
 				fi
 			fi
 
 			DEF_IFACE="br-lan"
-			if [ -z "$IFACE" ] || echo "$IFACE" | grep -qE '^(phy|wlan|ra|ath)[0-9]'; then
+			if [ -z "$IFACE" ] || printf '%s' "$IFACE" | grep -qE '^(phy|wlan|ra|ath)[0-9]'; then
 				IFACE="$DEF_IFACE"
 			fi
 
@@ -345,13 +402,13 @@ if [ "$1" = "call" ]; then
 				DEVS=$(ubus call iwinfo devices 2>/dev/null | jsonfilter -e '@.devices[*]' 2>/dev/null || true)
 				for d in $DEVS; do
 					ASSOC=$(ubus call iwinfo assoclist "{\"device\":\"$d\"}" 2>/dev/null || true)
-					if echo "$ASSOC" | grep -qi "$MAC" 2>/dev/null; then
+					if printf '%s' "$ASSOC" | grep -Fqi "$MAC" 2>/dev/null; then
 						IS_WL="true"
 						INFO=$(ubus call iwinfo info "{\"device\":\"$d\"}" 2>/dev/null || true)
-						SSID=$(echo "$INFO" | jsonfilter -e '@.ssid' 2>/dev/null || true)
-						FREQ=$(echo "$INFO" | jsonfilter -e '@.frequency' 2>/dev/null || true)
-						SIG=$(echo "$ASSOC" | jsonfilter -e "@.results[?(@.mac=='${MAC}')].signal" 2>/dev/null || true)
-						NOISE=$(echo "$ASSOC" | jsonfilter -e "@.results[?(@.mac=='${MAC}')].noise" 2>/dev/null || true)
+						SSID=$(printf '%s' "$INFO" | jsonfilter -e '@.ssid' 2>/dev/null || true)
+						FREQ=$(printf '%s' "$INFO" | jsonfilter -e '@.frequency' 2>/dev/null || true)
+						SIG=$(printf '%s' "$ASSOC" | jsonfilter -e "@.results[?(@.mac=='${MAC}')].signal" 2>/dev/null || true)
+						NOISE=$(printf '%s' "$ASSOC" | jsonfilter -e "@.results[?(@.mac=='${MAC}')].noise" 2>/dev/null || true)
 						[ -z "$SIG" ] && SIG="-65"
 						[ -z "$NOISE" ] && NOISE="-95"
 						break
@@ -369,14 +426,14 @@ if [ "$1" = "call" ]; then
 			if command -v uci >/dev/null 2>&1; then
 				for s in $(uci -q show wireless 2>/dev/null | grep -E "=['\"]?wifi-iface['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
 					[ -z "$s" ] && continue
-					d=$(uci -q get wireless.$s.device 2>/dev/null || true)
-					m=$(uci -q get wireless.$s.mode 2>/dev/null || echo "ap")
-					ssid=$(uci -q get wireless.$s.ssid 2>/dev/null || true)
-					disabled=$(uci -q get wireless.$s.disabled 2>/dev/null || echo "0")
-					macfilter=$(uci -q get wireless.$s.macfilter 2>/dev/null || echo "disable")
+					d=$(uci -q get "wireless.$s.device" 2>/dev/null || true)
+					m=$(uci -q get "wireless.$s.mode" 2>/dev/null || echo "ap")
+					ssid=$(uci -q get "wireless.$s.ssid" 2>/dev/null || true)
+					disabled=$(uci -q get "wireless.$s.disabled" 2>/dev/null || echo "0")
+					macfilter=$(uci -q get "wireless.$s.macfilter" 2>/dev/null || echo "disable")
 
 					maclist_json="[]"
-					mlist=$(uci -q get wireless.$s.maclist 2>/dev/null || true)
+					mlist=$(uci -q get "wireless.$s.maclist" 2>/dev/null || true)
 					if [ -n "$mlist" ]; then
 						m_items=""
 						m_first=1
@@ -398,48 +455,72 @@ if [ "$1" = "call" ]; then
 			;;
 
 		setMacFilter)
-			SEC=$(echo "$INPUT" | jsonfilter -e '@.section' 2>/dev/null)
-			MAC=$(echo "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
-			ACT=$(echo "$INPUT" | jsonfilter -e '@.action' 2>/dev/null)
+			SEC=$(printf '%s' "$INPUT" | jsonfilter -e '@.section' 2>/dev/null)
+			MAC=$(printf '%s' "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
+			ACT=$(printf '%s' "$INPUT" | jsonfilter -e '@.action' 2>/dev/null)
 
-			if [ -n "$SEC" ] && [ -n "$MAC" ]; then
-				if [ "$ACT" = "add" ]; then
-					uci set wireless.$SEC.macfilter='allow'
-					uci del_list wireless.$SEC.maclist="$MAC" 2>/dev/null || true
-					uci add_list wireless.$SEC.maclist="$MAC"
-				elif [ "$ACT" = "remove" ]; then
-					uci del_list wireless.$SEC.maclist="$MAC" 2>/dev/null || true
-				fi
-				uci commit wireless
-				wifi reload >/dev/null 2>&1 &
+			if ! valid_section "$SEC"; then
+				echo '{"error":"Invalid wireless section"}'
+				exit 0
 			fi
+			if ! valid_mac "$MAC"; then
+				echo '{"error":"Invalid MAC address"}'
+				exit 0
+			fi
+			if [ "$ACT" != "add" ] && [ "$ACT" != "remove" ]; then
+				echo '{"error":"Invalid action"}'
+				exit 0
+			fi
+
+			# Ensure target section actually exists and is a wifi-iface
+			if [ "$(uci -q get "wireless.$SEC" 2>/dev/null)" != "wifi-iface" ]; then
+				echo '{"error":"Wireless interface section not found"}'
+				exit 0
+			fi
+
+			if [ "$ACT" = "add" ]; then
+				uci set "wireless.$SEC.macfilter=allow"
+				uci del_list "wireless.$SEC.maclist=$MAC" 2>/dev/null || true
+				uci add_list "wireless.$SEC.maclist=$MAC"
+			elif [ "$ACT" = "remove" ]; then
+				uci del_list "wireless.$SEC.maclist=$MAC" 2>/dev/null || true
+			fi
+			uci commit wireless
+			wifi reload >/dev/null 2>&1 &
 			echo '{"success":true}'
 			;;
 
 		setFirewallRule)
-			MAC=$(echo "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
-			ACT=$(echo "$INPUT" | jsonfilter -e '@.action' 2>/dev/null)
+			MAC=$(printf '%s' "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
+			ACT=$(printf '%s' "$INPUT" | jsonfilter -e '@.action' 2>/dev/null)
 
-			if [ -n "$MAC" ]; then
-				CLEAN_MAC=$(echo "$MAC" | tr -d ':')
-				RULE_NAME="cm_${CLEAN_MAC}"
-
-				for s in $(uci -q show firewall 2>/dev/null | grep -E "\.name=['\"]?${RULE_NAME}['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
-					[ -n "$s" ] && uci delete firewall.$s 2>/dev/null || true
-				done
-
-				if [ "$ACT" = "block" ]; then
-					SID=$(uci add firewall rule)
-					uci set firewall.$SID.name="$RULE_NAME"
-					uci set firewall.$SID.src="lan"
-					uci set firewall.$SID.dest="wan"
-					uci set firewall.$SID.src_mac="$MAC"
-					uci set firewall.$SID.target="REJECT"
-					uci set firewall.$SID.comment="Client Manager: block $MAC"
-				fi
-				uci commit firewall
-				/etc/init.d/firewall reload >/dev/null 2>&1 &
+			if ! valid_mac "$MAC"; then
+				echo '{"error":"Invalid MAC address"}'
+				exit 0
 			fi
+			if [ "$ACT" != "block" ] && [ "$ACT" != "unblock" ]; then
+				echo '{"error":"Invalid action"}'
+				exit 0
+			fi
+
+			CLEAN_MAC=$(printf '%s' "$MAC" | tr -d ':')
+			RULE_NAME="cm_${CLEAN_MAC}"
+
+			for s in $(uci -q show firewall 2>/dev/null | grep -E "\.name=['\"]?${RULE_NAME}['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
+				valid_section "$s" && uci delete "firewall.$s" 2>/dev/null || true
+			done
+
+			if [ "$ACT" = "block" ]; then
+				SID=$(uci add firewall rule)
+				uci set "firewall.$SID.name=$RULE_NAME"
+				uci set "firewall.$SID.src=lan"
+				uci set "firewall.$SID.dest=wan"
+				uci set "firewall.$SID.src_mac=$MAC"
+				uci set "firewall.$SID.target=REJECT"
+				uci set "firewall.$SID.comment=Client Manager: block $MAC"
+			fi
+			uci commit firewall
+			/etc/init.d/firewall reload >/dev/null 2>&1 &
 			echo '{"success":true}'
 			;;
 
@@ -449,12 +530,12 @@ if [ "$1" = "call" ]; then
 			if command -v uci >/dev/null 2>&1; then
 				for s in $(uci -q show firewall 2>/dev/null | grep -E "=['\"]?rule['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
 					[ -z "$s" ] && continue
-					rname=$(uci -q get firewall.$s.name 2>/dev/null || true)
+					rname=$(uci -q get "firewall.$s.name" 2>/dev/null || true)
 					case "$rname" in
 						cm_*)
-							smac=$(uci -q get firewall.$s.src_mac 2>/dev/null || true)
-							target=$(uci -q get firewall.$s.target 2>/dev/null || true)
-							comment=$(uci -q get firewall.$s.comment 2>/dev/null || true)
+							smac=$(uci -q get "firewall.$s.src_mac" 2>/dev/null || true)
+							target=$(uci -q get "firewall.$s.target" 2>/dev/null || true)
+							comment=$(uci -q get "firewall.$s.comment" 2>/dev/null || true)
 							[ "$FIRST" -eq 0 ] && RULES="${RULES},"
 							FIRST=0
 							RULES="${RULES}{\"section\":\"$s\",\"name\":\"$rname\",\"src_mac\":\"$smac\",\"target\":\"$target\",\"comment\":\"$comment\"}"
@@ -467,16 +548,19 @@ if [ "$1" = "call" ]; then
 			;;
 
 		deleteFirewallRule)
-			MAC=$(echo "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
-			if [ -n "$MAC" ]; then
-				CLEAN_MAC=$(echo "$MAC" | tr -d ':')
-				RULE_NAME="cm_${CLEAN_MAC}"
-				for s in $(uci -q show firewall 2>/dev/null | grep -E "\.name=['\"]?${RULE_NAME}['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
-					[ -n "$s" ] && uci delete firewall.$s 2>/dev/null || true
-				done
-				uci commit firewall
-				/etc/init.d/firewall reload >/dev/null 2>&1 &
+			MAC=$(printf '%s' "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
+			if ! valid_mac "$MAC"; then
+				echo '{"error":"Invalid MAC address"}'
+				exit 0
 			fi
+
+			CLEAN_MAC=$(printf '%s' "$MAC" | tr -d ':')
+			RULE_NAME="cm_${CLEAN_MAC}"
+			for s in $(uci -q show firewall 2>/dev/null | grep -E "\.name=['\"]?${RULE_NAME}['\"]?" | cut -d. -f2 | cut -d= -f1 | tr -d "'\""); do
+				valid_section "$s" && uci delete "firewall.$s" 2>/dev/null || true
+			done
+			uci commit firewall
+			/etc/init.d/firewall reload >/dev/null 2>&1 &
 			echo '{"success":true}'
 			;;
 
@@ -493,7 +577,8 @@ if [ "$1" = "call" ]; then
 
 			if [ -n "$CT" ]; then
 				TMP_BW="/tmp/cm_bw_$$.json"
-				echo "$CT" | awk '
+				trap 'rm -f "$TMP_BW" 2>/dev/null' EXIT INT TERM
+				printf '%s\n' "$CT" | awk '
 				BEGIN { print "{\"bandwidth\":["; first = 1 }
 				{
 					src_ip = ""
@@ -553,12 +638,12 @@ if [ "$1" = "call" ]; then
 				fi
 				for s in $SECS; do
 					[ -z "$s" ] && continue
-					lmac=$(uci -q get clientmanager.$s.mac 2>/dev/null || true)
-					lip=$(uci -q get clientmanager.$s.ip 2>/dev/null || true)
-					ldl_val=$(uci -q get clientmanager.$s.download_val 2>/dev/null || uci -q get clientmanager.$s.download_mbps 2>/dev/null || echo "0")
-					ldl_unit=$(uci -q get clientmanager.$s.download_unit 2>/dev/null || echo "Mbps")
-					lul_val=$(uci -q get clientmanager.$s.upload_val 2>/dev/null || uci -q get clientmanager.$s.upload_mbps 2>/dev/null || echo "0")
-					lul_unit=$(uci -q get clientmanager.$s.upload_unit 2>/dev/null || echo "Mbps")
+					lmac=$(uci -q get "clientmanager.$s.mac" 2>/dev/null || true)
+					lip=$(uci -q get "clientmanager.$s.ip" 2>/dev/null || true)
+					ldl_val=$(uci -q get "clientmanager.$s.download_val" 2>/dev/null || uci -q get "clientmanager.$s.download_mbps" 2>/dev/null || echo "0")
+					ldl_unit=$(uci -q get "clientmanager.$s.download_unit" 2>/dev/null || echo "Mbps")
+					lul_val=$(uci -q get "clientmanager.$s.upload_val" 2>/dev/null || uci -q get "clientmanager.$s.upload_mbps" 2>/dev/null || echo "0")
+					lul_unit=$(uci -q get "clientmanager.$s.upload_unit" 2>/dev/null || echo "Mbps")
 					if [ -n "$lmac" ]; then
 						[ "$FIRST" -eq 0 ] && LIMITS="${LIMITS},"
 						FIRST=0
@@ -571,71 +656,79 @@ if [ "$1" = "call" ]; then
 			;;
 
 		setSpeedLimit)
-			MAC=$(echo "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
-			IP=$(echo "$INPUT" | jsonfilter -e '@.ip' 2>/dev/null)
-			DL_VAL=$(echo "$INPUT" | jsonfilter -e '@.download_val' 2>/dev/null || echo "")
-			DL_UNIT=$(echo "$INPUT" | jsonfilter -e '@.download_unit' 2>/dev/null || echo "Mbps")
-			UL_VAL=$(echo "$INPUT" | jsonfilter -e '@.upload_val' 2>/dev/null || echo "")
-			UL_UNIT=$(echo "$INPUT" | jsonfilter -e '@.upload_unit' 2>/dev/null || echo "Mbps")
+			MAC=$(printf '%s' "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
+			IP=$(printf '%s' "$INPUT" | jsonfilter -e '@.ip' 2>/dev/null)
+			DL_VAL=$(printf '%s' "$INPUT" | jsonfilter -e '@.download_val' 2>/dev/null || echo "")
+			DL_UNIT=$(printf '%s' "$INPUT" | jsonfilter -e '@.download_unit' 2>/dev/null || echo "Mbps")
+			UL_VAL=$(printf '%s' "$INPUT" | jsonfilter -e '@.upload_val' 2>/dev/null || echo "")
+			UL_UNIT=$(printf '%s' "$INPUT" | jsonfilter -e '@.upload_unit' 2>/dev/null || echo "Mbps")
 
 			[ -z "$DL_VAL" ] && DL_VAL="0"
 			[ -z "$DL_UNIT" ] && DL_UNIT="Mbps"
 			[ -z "$UL_VAL" ] && UL_VAL="0"
 			[ -z "$UL_UNIT" ] && UL_UNIT="Mbps"
 
-			if [ -n "$MAC" ]; then
-				[ -f /etc/config/clientmanager ] || echo "# Client Manager Config" > /etc/config/clientmanager
-				CLEAN_MAC=$(echo "$MAC" | tr -d ':')
-				SEC_NAME="lim_${CLEAN_MAC}"
+			if ! valid_mac "$MAC"; then
+				echo '{"error":"Invalid MAC address"}'
+				exit 0
+			fi
+			if ! valid_number "$DL_VAL" || ! valid_number "$UL_VAL"; then
+				echo '{"error":"Invalid speed limit numeric value"}'
+				exit 0
+			fi
+			if ! valid_unit "$DL_UNIT" || ! valid_unit "$UL_UNIT"; then
+				echo '{"error":"Invalid speed unit"}'
+				exit 0
+			fi
 
-				[ -z "$IP" ] && [ -f /tmp/dhcp.leases ] && IP=$(grep -i "$MAC" /tmp/dhcp.leases | awk '{print $3}' | head -n 1 || true)
-				[ -z "$IP" ] && [ -f /proc/net/arp ] && IP=$(grep -i "$MAC" /proc/net/arp | awk '{print $1}' | head -n 1 || true)
+			[ -z "$IP" ] && [ -f /tmp/dhcp.leases ] && IP=$(grep -Fi "$MAC" /tmp/dhcp.leases | awk '{print $3}' | head -n 1 || true)
+			[ -z "$IP" ] && [ -f /proc/net/arp ] && IP=$(grep -Fi "$MAC" /proc/net/arp | awk '{print $1}' | head -n 1 || true)
 
-				uci delete clientmanager.$SEC_NAME 2>/dev/null || true
+			if [ -n "$IP" ] && ! valid_ip "$IP"; then
+				echo '{"error":"Invalid IPv4 address"}'
+				exit 0
+			fi
 
-				HAS_DL=$(awk -v v="$DL_VAL" 'BEGIN { print (v+0 > 0) ? 1 : 0 }')
-				HAS_UL=$(awk -v v="$UL_VAL" 'BEGIN { print (v+0 > 0) ? 1 : 0 }')
+			[ -f /etc/config/clientmanager ] || echo "# Client Manager Config" > /etc/config/clientmanager
+			CLEAN_MAC=$(printf '%s' "$MAC" | tr -d ':')
+			SEC_NAME="lim_${CLEAN_MAC}"
 
-				if [ "$HAS_DL" -eq 1 ] || [ "$HAS_UL" -eq 1 ]; then
-					uci set clientmanager.$SEC_NAME=limit
-					uci set clientmanager.$SEC_NAME.mac="$MAC"
-					[ -n "$IP" ] && uci set clientmanager.$SEC_NAME.ip="$IP"
-					uci set clientmanager.$SEC_NAME.download_val="$DL_VAL"
-					uci set clientmanager.$SEC_NAME.download_unit="$DL_UNIT"
-					uci set clientmanager.$SEC_NAME.upload_val="$UL_VAL"
-					uci set clientmanager.$SEC_NAME.upload_unit="$UL_UNIT"
-				fi
-				uci commit clientmanager
+			uci delete "clientmanager.$SEC_NAME" 2>/dev/null || true
 
-				# Apply dynamic nftables rules
-				if command -v nft >/dev/null 2>&1; then
-					HANDLES=$(nft -a list chain inet fw4 forward 2>/dev/null | grep -E "cm_lim_${CLEAN_MAC}" | awk '{print $NF}')
-					for h in $HANDLES; do
-						nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
-					done
+			HAS_DL=0
+			HAS_UL=0
+			is_positive "$DL_VAL" && HAS_DL=1
+			is_positive "$UL_VAL" && HAS_UL=1
 
-					if [ -n "$IP" ]; then
-						if [ "$HAS_DL" -eq 1 ]; then
-							DL_BYTES=$(awk -v val="$DL_VAL" -v unit="$DL_UNIT" 'BEGIN {
-								v = val + 0
-								if (unit == "MBps") bytes = v * 1000000
-								else if (unit == "Kbps") bytes = v * 125
-								else if (unit == "KBps") bytes = v * 1000
-								else bytes = v * 125000
-								print int(bytes)
-							}')
+			if [ "$HAS_DL" -eq 1 ] || [ "$HAS_UL" -eq 1 ]; then
+				uci set "clientmanager.$SEC_NAME=limit"
+				uci set "clientmanager.$SEC_NAME.mac=$MAC"
+				[ -n "$IP" ] && uci set "clientmanager.$SEC_NAME.ip=$IP"
+				uci set "clientmanager.$SEC_NAME.download_val=$DL_VAL"
+				uci set "clientmanager.$SEC_NAME.download_unit=$DL_UNIT"
+				uci set "clientmanager.$SEC_NAME.upload_val=$UL_VAL"
+				uci set "clientmanager.$SEC_NAME.upload_unit=$UL_UNIT"
+			fi
+			uci commit clientmanager
+
+			# Apply dynamic nftables rules
+			if command -v nft >/dev/null 2>&1; then
+				HANDLES=$(nft -a list chain inet fw4 forward 2>/dev/null | grep -E "cm_lim_${CLEAN_MAC}" | awk '{print $NF}')
+				for h in $HANDLES; do
+					printf '%s' "$h" | grep -qE '^[0-9]+$' && nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
+				done
+
+				if [ -n "$IP" ]; then
+					if [ "$HAS_DL" -eq 1 ]; then
+						DL_BYTES=$(calc_bytes "$DL_VAL" "$DL_UNIT")
+						if printf '%s' "$DL_BYTES" | grep -qE '^[0-9]+$' && [ "$DL_BYTES" -gt 0 ]; then
 							nft insert rule inet fw4 forward ip daddr "$IP" limit rate over "${DL_BYTES} bytes/second" drop comment "cm_lim_${CLEAN_MAC}" 2>/dev/null || true
 						fi
+					fi
 
-						if [ "$HAS_UL" -eq 1 ]; then
-							UL_BYTES=$(awk -v val="$UL_VAL" -v unit="$UL_UNIT" 'BEGIN {
-								v = val + 0
-								if (unit == "MBps") bytes = v * 1000000
-								else if (unit == "Kbps") bytes = v * 125
-								else if (unit == "KBps") bytes = v * 1000
-								else bytes = v * 125000
-								print int(bytes)
-							}')
+					if [ "$HAS_UL" -eq 1 ]; then
+						UL_BYTES=$(calc_bytes "$UL_VAL" "$UL_UNIT")
+						if printf '%s' "$UL_BYTES" | grep -qE '^[0-9]+$' && [ "$UL_BYTES" -gt 0 ]; then
 							nft insert rule inet fw4 forward ip saddr "$IP" limit rate over "${UL_BYTES} bytes/second" drop comment "cm_lim_${CLEAN_MAC}" 2>/dev/null || true
 						fi
 					fi
@@ -645,22 +738,25 @@ if [ "$1" = "call" ]; then
 			;;
 
 		deleteSpeedLimit)
-			MAC=$(echo "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
-			if [ -n "$MAC" ]; then
-				[ -f /etc/config/clientmanager ] || echo "# Client Manager Config" > /etc/config/clientmanager
-				CLEAN_MAC=$(echo "$MAC" | tr -d ':')
-				SEC_NAME="lim_${CLEAN_MAC}"
-
-				if command -v nft >/dev/null 2>&1; then
-					HANDLES=$(nft -a list chain inet fw4 forward 2>/dev/null | grep -E "cm_lim_${CLEAN_MAC}" | awk '{print $NF}')
-					for h in $HANDLES; do
-						nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
-					done
-				fi
-
-				uci delete clientmanager.$SEC_NAME 2>/dev/null || true
-				uci commit clientmanager
+			MAC=$(printf '%s' "$INPUT" | jsonfilter -e '@.mac' 2>/dev/null | tr 'a-z' 'A-Z')
+			if ! valid_mac "$MAC"; then
+				echo '{"error":"Invalid MAC address"}'
+				exit 0
 			fi
+
+			[ -f /etc/config/clientmanager ] || echo "# Client Manager Config" > /etc/config/clientmanager
+			CLEAN_MAC=$(printf '%s' "$MAC" | tr -d ':')
+			SEC_NAME="lim_${CLEAN_MAC}"
+
+			if command -v nft >/dev/null 2>&1; then
+				HANDLES=$(nft -a list chain inet fw4 forward 2>/dev/null | grep -E "cm_lim_${CLEAN_MAC}" | awk '{print $NF}')
+				for h in $HANDLES; do
+					printf '%s' "$h" | grep -qE '^[0-9]+$' && nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
+				done
+			fi
+
+			uci delete "clientmanager.$SEC_NAME" 2>/dev/null || true
+			uci commit clientmanager
 			echo '{"success":true}'
 			;;
 
